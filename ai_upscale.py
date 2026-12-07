@@ -91,8 +91,10 @@ def estimate_noise_level(image: QImage) -> float:
     ptr = gray.constBits()
     if hasattr(ptr, "setsize"):  # PyQt compatibility; PySide6 returns a sized memoryview.
         ptr.setsize(bytes_per_line * h)
-    buf = bytes(ptr)
-    arr = np.frombuffer(buf, dtype=np.uint8).reshape(h, bytes_per_line)[:, :w].astype(np.float64)
+    # 3x3マスクの応答は最大でも±2040。int16で正確に計算できる。
+    # QImageのバッファをbytesへ複製せず、必要な型変換だけ行う。
+    arr = np.frombuffer(ptr, dtype=np.uint8, count=bytes_per_line * h).reshape(
+        h, bytes_per_line)[:, :w].astype(np.int16)
 
     # 3x3マスク [[1,-2,1],[-2,4,-2],[1,-2,1]] との畳み込み(有効領域のみ、境界は除く)
     conv = (
@@ -104,7 +106,7 @@ def estimate_noise_level(image: QImage) -> float:
     if inner_w <= 0 or inner_h <= 0:
         return 0.0
 
-    sigma = np.sqrt(np.pi / 2) / (6 * inner_w * inner_h) * np.sum(np.abs(conv))
+    sigma = np.sqrt(np.pi / 2) / (6 * inner_w * inner_h) * np.sum(np.abs(conv), dtype=np.int64)
     return float(sigma)
 
 
@@ -199,12 +201,14 @@ def is_engine_available(engine_key):
     if engine.get("in_process"):
         # OpenVINOはPythonパッケージとして提供されるため、Windows専用ではなく
         # パッケージがインポートできるか、モデル用フォルダがあるかで判定する
+        models_dir = get_ai_upscale_dir() / engine["models_subdir"]
+        if not models_dir.is_dir():
+            return False
         try:
             import openvino  # noqa: F401
-        except ImportError:
+        except (ImportError, OSError):
             return False
-        models_dir = get_ai_upscale_dir() / engine["models_subdir"]
-        return models_dir.exists()
+        return True
     if sys.platform != "win32":
         return False
     exe = get_ai_upscale_dir() / engine["exe_name"]
@@ -402,8 +406,8 @@ def run_openvino_inference(model_name, device, image: QImage) -> QImage:
     ptr = rgb_image.constBits()
     if hasattr(ptr, "setsize"):
         ptr.setsize(bytes_per_line * h)
-    buf = bytes(ptr)
-    arr = np.frombuffer(buf, dtype=np.uint8).reshape(h, bytes_per_line)[:, :w * 3].reshape(h, w, 3)
+    arr = np.frombuffer(ptr, dtype=np.uint8, count=bytes_per_line * h).reshape(
+        h, bytes_per_line)[:, :w * 3].reshape(h, w, 3)
 
     input_data = arr.astype(np.float32) / 255.0
     input_data = input_data.transpose(2, 0, 1)[np.newaxis, ...]  # NHWC -> NCHW
@@ -706,6 +710,9 @@ class BatchAIUpscaleWorker(QObject):
             current_dir = tmp_root / "pass0"
             current_dir.mkdir()
             for i, (cache_key, image) in enumerate(self.items):
+                if self._cancel_requested:
+                    self.cancelled.emit()
+                    return
                 fname = f"item_{i:04d}.png"
                 if not image.save(str(current_dir / fname), "PNG"):
                     self.failed.emit(f"入力画像の一時保存に失敗しました(item {i})")
