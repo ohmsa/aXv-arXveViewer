@@ -616,6 +616,118 @@ for a,b in pairs:
             worker.run()
         self.assertEqual(failures, [('archive', 0)])
 
+    def test_plain_zip_listing_does_not_decompress_first_image(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'plain.zip'
+            with zipfile.ZipFile(path, 'w') as zf:
+                zf.writestr('first.png', b'first')
+            with patch.object(zipfile.ZipFile, 'read', side_effect=AssertionError('eager read')):
+                reader = viewer.ArchiveReader(str(path), [])
+            try:
+                self.assertEqual(reader.image_names, ['first.png'])
+                self.assertEqual(reader.read_independent('first.png'), b'first')
+            finally:
+                reader.close()
+
+    @unittest.skipUnless(viewer.HAS_PYZIPPER, 'pyzipper required')
+    def test_mixed_zip_validates_encrypted_entry_not_plain_first_entry(self):
+        import pyzipper
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'mixed.zip'
+            with pyzipper.AESZipFile(path, 'w') as zf:
+                zf.writestr('a.png', b'plain')
+                zf.setpassword(b'correct')
+                zf.setencryption(pyzipper.WZ_AES, nbits=128)
+                zf.writestr('b.png', b'protected')
+            reader = viewer.ArchiveReader(str(path), ['wrong', 'correct'])
+            try:
+                self.assertEqual(reader._working_password, 'correct')
+                self.assertEqual(reader.read_independent('a.png'), b'plain')
+                self.assertEqual(reader.read_independent('b.png'), b'protected')
+            finally:
+                reader.close()
+
+    def test_thumbnail_decoder_exception_releases_worker(self):
+        reader = Mock()
+        reader.image_names = ['bad.tlg']
+        reader.read_independent.return_value = b'broken'
+        worker = viewer.ThumbnailWorker('archive', [])
+        failures = []
+        worker.failed.connect(failures.append)
+        with patch.object(viewer, 'ArchiveReader', return_value=reader), \
+                patch.object(viewer, 'decode_tlg', side_effect=ValueError('bad image')):
+            worker.run()
+        self.assertEqual(failures, ['archive'])
+        reader.close.assert_called_once()
+
+    def test_folder_thumbnails_bounded_and_survive_same_folder_reopen(self):
+        browser = self.v.folder_browser
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            for index in range(12):
+                self.assertTrue(self.image.save(str(folder / f'{index:02}.png')))
+            browser.show_folder(str(folder))
+            self.assertLessEqual(len(browser._thumbnail_threads), browser.MAX_THUMBNAIL_THREADS)
+            browser.show_folder(str(folder))
+            self.assertLessEqual(
+                len(browser._thumbnail_threads) + len(browser._retiring_threads),
+                browser.MAX_THUMBNAIL_THREADS)
+            spin_until(lambda: not browser._thumbnail_threads
+                       and not browser._retiring_threads and not browser._thumbnail_queue)
+            self.assertEqual(len(browser._buttons_by_path), 12)
+            for button in browser._buttons_by_path.values():
+                pixmap = button.icon().pixmap(32, 32)
+                self.assertFalse(pixmap.isNull())
+                self.assertEqual(pixmap.toImage().pixelColor(16, 16).red(), 128)
+
+    def test_thumbnail_reduces_payload_only_for_folder_view(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'large.png'
+            image = QImage(320, 160, QImage.Format_RGB32)
+            image.fill(0xff808080)
+            self.assertTrue(image.save(str(path)))
+            for size in (None, 96):
+                worker = viewer.ThumbnailWorker(str(path), [], thumbnail_size=size)
+                results = []
+                worker.loaded.connect(lambda *args: results.append(args))
+                worker.run()
+                self.assertEqual(len(results), 1)
+                _, result, raw, _ = results[0]
+                self.assertEqual((result.width(), result.height()), (320, 160) if size is None else (96, 48))
+                self.assertEqual(bool(raw), size is None)
+
+    def test_noise_estimate_matches_float_reference_for_padded_rows(self):
+        import numpy as np
+        image = QImage(17, 19, QImage.Format_Grayscale8)
+        for y in range(image.height()):
+            for x in range(image.width()):
+                image.setPixel(x, y, ((x + y) % 2) * 255 * 0x010101 | 0xff000000)
+        gray = image.convertToFormat(QImage.Format_Grayscale8)
+        w, h = gray.width(), gray.height()
+        arr = np.frombuffer(bytes(gray.constBits()), dtype=np.uint8).reshape(
+            h, gray.bytesPerLine())[:, :w].astype(np.float64)
+        mask = np.array([[1, -2, 1], [-2, 4, -2], [1, -2, 1]])
+        total = sum(abs((arr[y:y+3, x:x+3] * mask).sum())
+                    for y in range(h-2) for x in range(w-2))
+        expected = np.sqrt(np.pi / 2) * total / (6 * (w-2) * (h-2))
+        self.assertAlmostEqual(ai_upscale.estimate_noise_level(image), expected, places=12)
+
+    def test_cancelled_batch_does_not_write_input_pngs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            engine = 'realesrgan'
+            (root / ai_upscale.ENGINES[engine]['exe_name']).touch()
+            image = Mock()
+            worker = ai_upscale.BatchAIUpscaleWorker([(0, image)], engine, 'test')
+            cancelled = []
+            worker.cancelled.connect(lambda: cancelled.append(True))
+            worker.request_cancel()
+            with patch.object(ai_upscale, 'get_ai_upscale_dir', return_value=root):
+                worker.run()
+            self.assertEqual(cancelled, [True])
+            image.save.assert_not_called()
+
+
 if __name__ == '__main__':
     unittest.main()
 

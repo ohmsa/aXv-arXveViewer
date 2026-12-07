@@ -20,7 +20,7 @@ RAR を扱うには unrar (または unar) コマンドが別途必要です。
 # 診断に使う)。修正のたびに、このソースコードを書いた日時で更新する。
 # 形式: YY(年2桁) + 月をA=1月,B=2月,...,L=12月で表した1文字 + DD(日) + "-" + HHMM(時刻)
 # 例: 2026年8月13日 06:48 -> "26H13-0648" (8月=8番目の文字=H)
-BUILD_MARKER = "26I08-single-pass-qt-fullscreen"
+BUILD_MARKER = "26L07-debug-performance"
 
 import sys
 import subprocess
@@ -32,6 +32,7 @@ import zipfile
 import io
 from pathlib import Path
 from datetime import datetime
+from collections import deque
 
 import numpy as np
 
@@ -652,9 +653,11 @@ class ArchiveReader:
                     names.append(fixed)
                     if fixed != info.filename:
                         self._display_to_raw_name[fixed] = info.filename
-                # パスワード不要かどうか、先頭画像を読んでみて確認
-                if names:
-                    zf.read(self._resolve_raw_name(names[0]))  # 読めなければ例外が飛ぶ
+                # 暗号化フラグは中央ディレクトリから取得できる。
+                # 通常ZIPの先頭画像をGUIスレッドで展開し直す必要はない。
+                # 平文と暗号化画像が混在するZIPもここで検出する。
+                if any(info.flag_bits & 1 for info in infos):
+                    raise RuntimeError("encrypted image")
                 self.image_names = self._sorted(names)
                 return
         except RuntimeError:
@@ -681,8 +684,9 @@ class ArchiveReader:
                         names.append(fixed)
                         if fixed != info.filename:
                             self._display_to_raw_name[fixed] = info.filename
-                    if names:
-                        zf.read(self._resolve_raw_name(names[0]))  # パスワードが正しいか実際に読んで確認
+                    encrypted = next((info for info in infos if info.flag_bits & 1), None)
+                    if encrypted is not None:
+                        zf.read(encrypted.filename)  # 平文画像ではパスワードを検証できない
                     self.image_names = self._sorted(names)
                     self._working_password = pw
                     return
@@ -898,7 +902,7 @@ class ThumbnailWorker(QObject):
     loaded = Signal(str, QImage, bytes, str)  # (path, image, raw_data, entry_name)
     failed = Signal(str)
 
-    def __init__(self, path, passwords, which="first", sort_key=None):
+    def __init__(self, path, passwords, which="first", sort_key=None, thumbnail_size=None):
         """which: "first"(最初のページ) または "last"(最後のページ)
         sort_key: 本体側のArchiveReaderと同じソート順を使うために渡す
         (自然順ソート設定が有効な場合、渡さないと文字列ソートとの食い違いで
@@ -908,30 +912,35 @@ class ThumbnailWorker(QObject):
         self.passwords = passwords
         self.which = which
         self.sort_key = sort_key
+        self.thumbnail_size = thumbnail_size
 
     def run(self):
+        reader = None
         try:
             reader = ArchiveReader(self.path, self.passwords, sort_key=self.sort_key)
             if not reader.image_names:
-                reader.close()
                 self.failed.emit(self.path)
                 return
             target_name = reader.image_names[0] if self.which == "first" else reader.image_names[-1]
             data = reader.read_independent(target_name)
-            reader.close()
-        except Exception:
-            self.failed.emit(self.path)
-            return
-
-        image = QImage()
-        if not image.loadFromData(data):
-            tlg_image = decode_tlg(data)
-            if tlg_image is None:
+            image = QImage()
+            if not image.loadFromData(data):
+                image = decode_tlg(data)
+            if image is None or image.isNull():
                 self.failed.emit(self.path)
                 return
-            image = tlg_image
-
-        self.loaded.emit(self.path, image, data, target_name)
+            if self.thumbnail_size is not None:
+                # フォルダ一覧へは縮小画像だけ渡す。隣接アーカイブの先読みは従来通り。
+                image = image.scaled(self.thumbnail_size, self.thumbnail_size,
+                                     Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                data = b""
+            self.loaded.emit(self.path, image, data, target_name)
+        except Exception as exc:
+            debug_print(f"[THUMBNAIL FAILED] {self.path}: {exc}")
+            self.failed.emit(self.path)
+        finally:
+            if reader is not None:
+                reader.close()
 
 
 def detect_archive_kind(path):
@@ -1019,6 +1028,10 @@ class FolderBrowserWidget(QWidget):
         self._thumbnail_threads = {}  # path -> (QThread, ThumbnailWorker) 現在のフォルダ表示分
         self._retiring_threads = []   # まだ終わっていないが表示からは外れた分(参照保持だけ目的)
         self._buttons_by_path = {}    # path -> ExplorerTile (サムネイル反映用)
+        self._thumbnail_queue = deque()
+        self._thumbnail_closing = False
+
+    MAX_THUMBNAIL_THREADS = 4
 
     ICON_SIZE_ORDER = ["small", "medium", "large", "xlarge"]
 
@@ -1081,20 +1094,13 @@ class FolderBrowserWidget(QWidget):
                 row += 1
 
     def _clear(self):
-        # 進行中のサムネイル読み込みスレッドは、参照を失う前にきちんと停止させる。
-        # wait()がタイムアウトした場合は_retiring_threadsに移して参照を保持し続け、
-        # スレッド自身のfinishedシグナルによる自然な後始末に任せる。
-        # (同じパスを再度スキャンした際に、辞書のキー衝突で参照を上書き＆消失させないため
-        # 「今のフォルダ用」の辞書とは別のリストで持つ)
-        for path_str, (thread, worker) in list(self._thumbnail_threads.items()):
+        # GUIスレッドで各ワーカーをwaitしない。終了まで参照を保持し、
+        # 古い結果と新しい同名パスの結果を混同しない。
+        self._thumbnail_queue.clear()
+        for thread, worker in self._thumbnail_threads.values():
+            self._retiring_threads.append((thread, worker))
             thread.quit()
-            if thread.wait(500):
-                thread.deleteLater()
-                worker.deleteLater()
-            else:
-                self._retiring_threads.append((thread, worker))
-                thread.finished.connect(lambda t=thread, w=worker: self._cleanup_retiring_thread(t, w))
-        self._thumbnail_threads = {}
+        self._thumbnail_threads.clear()
 
         self._buttons_by_path.clear()
         while self.grid.count():
@@ -1103,14 +1109,6 @@ class FolderBrowserWidget(QWidget):
             if w is not None:
                 self.button_group.removeButton(w)
                 w.deleteLater()
-
-    def _cleanup_retiring_thread(self, thread, worker):
-        try:
-            self._retiring_threads.remove((thread, worker))
-        except ValueError:
-            pass
-        thread.deleteLater()
-        worker.deleteLater()
 
     def _tile_qss(self):
         return """
@@ -1147,36 +1145,47 @@ class FolderBrowserWidget(QWidget):
         return btn
 
     def _start_thumbnail_load(self, path_str):
-        thread = QThread(self)
-        worker = ThumbnailWorker(path_str, self.passwords)
-        worker.moveToThread(thread)
+        self._thumbnail_queue.append(path_str)
+        self._drain_thumbnail_queue()
 
-        thread.started.connect(worker.run)
-        worker.loaded.connect(self._on_thumbnail_loaded)
-        worker.failed.connect(self._on_thumbnail_failed)
-        worker.loaded.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        thread.finished.connect(lambda: self._cleanup_thumb_thread(path_str))
+    def _drain_thumbnail_queue(self):
+        while (not self._thumbnail_closing and self._thumbnail_queue
+               and len(self._thumbnail_threads) + len(self._retiring_threads) < self.MAX_THUMBNAIL_THREADS):
+            path_str = self._thumbnail_queue.popleft()
+            if path_str not in self._buttons_by_path or path_str in self._thumbnail_threads:
+                continue
+            thread = QThread(self)
+            thumb_px = self.ICON_SIZES[self.icon_size_level]["thumb"]
+            worker = ThumbnailWorker(path_str, self.passwords, thumbnail_size=thumb_px)
+            worker.moveToThread(thread)
+            thread.started.connect(worker.run)
+            worker.loaded.connect(self._on_thumbnail_loaded)
+            worker.failed.connect(self._on_thumbnail_failed)
+            worker.loaded.connect(thread.quit)
+            worker.failed.connect(thread.quit)
+            thread.finished.connect(worker.deleteLater)
+            thread.finished.connect(
+                lambda p=path_str, t=thread, w=worker: self._cleanup_thumb_thread(p, t, w),
+                Qt.ConnectionType.QueuedConnection)
+            self._thumbnail_threads[path_str] = (thread, worker)
+            thread.start()
 
-        self._thumbnail_threads[path_str] = (thread, worker)
-        thread.start()
-
-    def _cleanup_thumb_thread(self, path_str):
-        entry = self._thumbnail_threads.pop(path_str, None)
-        if entry is not None:
-            thread, worker = entry
-            thread.deleteLater()
-            worker.deleteLater()
+    def _cleanup_thumb_thread(self, path_str, thread, worker):
+        entry = (thread, worker)
+        if self._thumbnail_threads.get(path_str) == entry:
+            del self._thumbnail_threads[path_str]
+        if entry in self._retiring_threads:
+            self._retiring_threads.remove(entry)
+        thread.deleteLater()
+        self._drain_thumbnail_queue()
 
     def _on_thumbnail_loaded(self, path_str, image, raw_data, entry_name):
+        entry = self._thumbnail_threads.get(path_str)
+        if entry is None or entry[1] is not self.sender():
+            return
         btn = self._buttons_by_path.get(path_str)
-        if btn is None:
-            return  # 既に別フォルダに移動済みなどで、このボタンは破棄されている
-        thumb_px = self.ICON_SIZES[self.icon_size_level]["thumb"]
-        pixmap = QPixmap.fromImage(image).scaled(
-            thumb_px, thumb_px, Qt.KeepAspectRatio, Qt.SmoothTransformation
-        )
-        btn.setIcon(QIcon(pixmap))
+        if btn is not None:
+            btn.setIcon(QIcon(QPixmap.fromImage(image)))
 
     def _on_thumbnail_failed(self, path_str):
         pass  # 仮アイコンのままにする
@@ -1667,6 +1676,10 @@ class ImageViewer(QMainWindow):
         self._reader_generation += 1
         self._prefetch_failed_indices.clear()
         self.original_pixmap = None
+        self.current_raw_data = None
+        self.current_pil_info = None
+        self.current_entry_info = None
+        self.current_data_size = 0
         self.current_noise_level = None
         self._noise_cache_key = None
         self._waiting_for_index = None
@@ -2006,7 +2019,7 @@ class ImageViewer(QMainWindow):
         self.current_raw_data = data  # プロパティダイアログで必要な時だけPILデコードする
         self.current_qimage_depth = image.depth()
         self.current_qimage_has_alpha = image.hasAlphaChannel()
-        self.current_entry_info = self.reader.get_entry_info(name)  # 既に開いたハンドルなので軽い
+        self.current_entry_info = None  # メタデータ取得はプロパティを開いた時だけ行う
         self.current_pil_info = None  # 遅延評価、show_properties_dialogで初めて計算する
 
         self.render_current_pixmap()
@@ -2063,15 +2076,14 @@ class ImageViewer(QMainWindow):
         else:
             # 現在位置に近い順(次を優先、その後前)に、全ページを対象にする。
             # 生画像はアーカイブ全体をメモリへ置くため、開始位置より前も含める。
-            backward_limit = total
-            offsets = []
-            for d in range(1, total + 1):
-                if self.index + d < total:
-                    offsets.append(self.index + d)
-                if self.index - d >= 0 and d <= backward_limit:
-                    offsets.append(self.index - d)
+            def nearby_indices():
+                for distance in range(1, max(self.index, total - 1 - self.index) + 1):
+                    if self.index + distance < total:
+                        yield self.index + distance
+                    if self.index - distance >= 0:
+                        yield self.index - distance
 
-            for target_index in offsets:
+            for target_index in nearby_indices():
                 if len(self._active_prefetch_threads) >= self.MAX_CONCURRENT_PREFETCH_THREADS:
                     break
                 if target_index in self._image_cache:
@@ -2178,6 +2190,7 @@ class ImageViewer(QMainWindow):
         if (self._closing or archive_path != self.current_archive_path
                 or (worker is not None and worker._reader_generation != self._reader_generation)):
             return
+        self._prefetch_failed_indices.discard(index)
         if index not in self._image_cache:
             self._image_cache[index] = (data, image)
         self._maybe_prefetch_ai(index, image)
@@ -2298,6 +2311,8 @@ class ImageViewer(QMainWindow):
         """Cancel workers and let Qt deliver their termination before destruction."""
         self._closing = True
         self._ai_queue.clear()
+        self.folder_browser._thumbnail_closing = True
+        self.folder_browser._thumbnail_queue.clear()
         entries = list(self._active_prefetch_threads.values())
         entries += list(self.folder_browser._thumbnail_threads.values())
         entries += list(self.folder_browser._retiring_threads)
@@ -3813,7 +3828,7 @@ class ImageViewer(QMainWindow):
             file_layout.addRow("ファイル名:", QLabel(name))
             file_layout.addRow("ページ:", QLabel(f"{self.index + 1} / {len(self.reader.image_names)}"))
 
-            info = self.current_entry_info
+            info = self.reader.get_entry_info(name)
             if info is not None:
                 uncompressed = getattr(info, "file_size", None)
                 compressed = getattr(info, "compress_size", None)
